@@ -5,6 +5,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "core/ImageProcessor.hpp"
+#include "core/LesionClassifier.hpp"
 #include "io/DatasetManager.hpp"
 
 namespace {
@@ -145,7 +146,21 @@ bool runPipelineAlgorithmTest() {
         return false;
     }
 
-    if (result.features.asymmetryIndex < 0.0 || result.features.asymmetryIndex > 0.25) {
+    if (result.features.circularity <= 0.0 || result.features.circularity > 1.0) {
+        std::cerr << "[FAIL] Circularidade fora do dominio (0, 1]: "
+                  << result.features.circularity << "\n";
+        return false;
+    }
+
+    if (result.features.solidity <= 0.0 || result.features.solidity > 1.0) {
+        std::cerr << "[FAIL] Solidez fora do dominio (0, 1]: "
+                  << result.features.solidity << "\n";
+        return false;
+    }
+
+    if (result.features.asymmetryIndex < 0.0 || result.features.asymmetryIndex > 0.25 ||
+        result.features.asymmetryMajor < 0.0 || result.features.asymmetryMajor > 1.0 ||
+        result.features.asymmetryMinor < 0.0 || result.features.asymmetryMinor > 1.0) {
         std::cerr << "[FAIL] Indice de assimetria incorreto para elipse simetrica deslocada: "
                   << result.features.asymmetryIndex << "\n";
         return false;
@@ -157,8 +172,56 @@ bool runPipelineAlgorithmTest() {
         return false;
     }
 
-    if (result.colorFeatures.colorClusters < 1) {
-        std::cerr << "[FAIL] Quantificacao de cores ABCD falhou.\n";
+    if (result.colorFeatures.colorClusters < 1 || result.colorFeatures.colorClusters > 6) {
+        std::cerr << "[FAIL] Quantificacao de cores ABCD fora do dominio [1, 6]: "
+                  << result.colorFeatures.colorClusters << "\n";
+        return false;
+    }
+
+    // Valida o calculo do escore ABCD e do classificador supervisionado SVM em amostras sinteticas
+    const auto abcdScore = melanoma::core::LesionClassifier::computeAbcdScore(
+        result.features, result.colorFeatures);
+    if (abcdScore.totalScore <= 0.0 || abcdScore.asymmetrySubscore < 0.0 || abcdScore.asymmetrySubscore > 2.0) {
+        std::cerr << "[FAIL] Escore de caracterizacao ABCD fora do dominio esperado: "
+                  << abcdScore.totalScore << "\n";
+        return false;
+    }
+
+    std::vector<melanoma::core::ClassifierSample> mockTrain;
+    for (int i = 0; i < 6; ++i) {
+        melanoma::core::ClassifierSample sBenign;
+        sBenign.id = "b" + std::to_string(i);
+        sBenign.groundTruthLabel = melanoma::io::LesionClass::Benign;
+        sBenign.morph = result.features;
+        sBenign.morph.asymmetryIndex = 0.06 + 0.01 * i;
+        sBenign.morph.compactness = 1.25 + 0.02 * i;
+        sBenign.color = result.colorFeatures;
+        sBenign.color.colorClusters = 1;
+        mockTrain.push_back(sBenign);
+
+        melanoma::core::ClassifierSample sMal;
+        sMal.id = "m" + std::to_string(i);
+        sMal.groundTruthLabel = melanoma::io::LesionClass::Malignant;
+        sMal.morph = result.features;
+        sMal.morph.asymmetryIndex = 0.38 + 0.02 * i;
+        sMal.morph.asymmetryMajor = 0.40;
+        sMal.morph.asymmetryMinor = 0.36;
+        sMal.morph.compactness = 3.80 + 0.1 * i;
+        sMal.morph.circularity = 1.0 / sMal.morph.compactness;
+        sMal.color = result.colorFeatures;
+        sMal.color.colorClusters = 4;
+        mockTrain.push_back(sMal);
+    }
+
+    melanoma::core::LesionClassifier clf;
+    if (! clf.trainSvm(mockTrain)) {
+        std::cerr << "[FAIL] Falha ao treinar classificador SVM nas amostras sinteticas.\n";
+        return false;
+    }
+    const auto evalSvm = clf.evaluateSvm(mockTrain);
+    if (evalSvm.accuracy < 0.85) {
+        std::cerr << "[FAIL] Acuracia do classificador SVM sintetico abaixo do esperado: "
+                  << evalSvm.accuracy << "\n";
         return false;
     }
 

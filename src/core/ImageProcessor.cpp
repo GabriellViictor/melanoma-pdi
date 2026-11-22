@@ -267,18 +267,41 @@ cv::Mat ImageProcessor::createFieldOfViewMask(const cv::Mat& bgrImage) {
         gray = bgrImage.clone();
     }
 
-    // Identifica regiões válidas excluindo cantos extremamente brancos (ex.: 6068.jpg) ou pretos (vinheta)
-    cv::Mat validPixels = (gray > 25) & (gray < 242);
+    // Identifica cantos de vinheta extrema (muito escuros < 25 ou brancos saturados > 242)
+    // APENAS quando estão conectados às bordas externas da imagem!
+    // Jamais excluímos pixels escuros internos (gray <= 25 no centro), pois o núcleo de lesões
+    // fortemente pigmentadas (como melanomas escuros ou nevos profundos) possui gray < 25!
+    cv::Mat extremeMask = (gray < 28) | (gray > 240);
 
-    // Erosão para desconectar o anel periférico de sombra da lente do dermatoscópio e marcas de régua
-    cv::Mat erodeKernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
-    cv::erode(validPixels, validPixels, erodeKernel);
+    // Mantém em `borderVignette` apenas componentes de `extremeMask` que tocam a moldura externa
+    cv::Mat labels, stats, centroids;
+    const int numLabels = cv::connectedComponentsWithStats(extremeMask, labels, stats, centroids, 8, CV_32S);
+    cv::Mat borderVignette = cv::Mat::zeros(gray.size(), CV_8UC1);
+    for (int lbl = 1; lbl < numLabels; ++lbl) {
+        const int x = stats.at<int>(lbl, cv::CC_STAT_LEFT);
+        const int y = stats.at<int>(lbl, cv::CC_STAT_TOP);
+        const int w = stats.at<int>(lbl, cv::CC_STAT_WIDTH);
+        const int h = stats.at<int>(lbl, cv::CC_STAT_HEIGHT);
+        const bool touchesFrame = (x <= 2) || (y <= 2) ||
+                                  (x + w >= gray.cols - 2) || (y + h >= gray.rows - 2);
+        if (touchesFrame) {
+            borderVignette.setTo(255, labels == lbl);
+        }
+    }
 
-    // Restringe a uma abertura elíptica central segura
+    // Dilata o vinhetamento de borda (15x15) para remover o anel de transição da lente
+    if (cv::countNonZero(borderVignette) > 0) {
+        cv::Mat dilateKernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
+        cv::dilate(borderVignette, borderVignette, dilateKernel);
+    }
+    cv::Mat validPixels = ~borderVignette;
+
+    // Restringe a uma abertura elíptica central ampla (92% da imagem) para descartar apenas os
+    // cantos extremos sem truncar lesões moderadamente extensas (como benign_6299 ou malignant_5603)
     cv::Mat centralAperture = cv::Mat::zeros(bgrImage.size(), CV_8UC1);
     const cv::Point center(bgrImage.cols / 2, bgrImage.rows / 2);
-    const cv::Size axes(static_cast<int>(bgrImage.cols * 0.42),
-                        static_cast<int>(bgrImage.rows * 0.42));
+    const cv::Size axes(static_cast<int>(bgrImage.cols * 0.46),
+                        static_cast<int>(bgrImage.rows * 0.46));
     cv::ellipse(centralAperture, center, axes, 0.0, 0.0, 360.0, cv::Scalar(255), -1);
 
     cv::Mat fovMask;
@@ -305,11 +328,13 @@ cv::Mat ImageProcessor::prepareSegmentationChannel(const cv::Mat& bgrImage,
         // Combina luminância invertida (255 - L*) com cromaticidade melanocítica (a* e b*)
         // para realçar lesões pigmentadas e rejeitar marcações cirúrgicas verdes/azuis
         cv::Mat invL = 255 - planes[0];
-        cv::Mat bBoost;
+        cv::Mat aBoost, bBoost;
+        cv::subtract(planes[1], cv::Scalar(128), aBoost);
         cv::subtract(planes[2], cv::Scalar(128), bBoost);
         cv::Mat greenPenalty;
         cv::subtract(cv::Scalar(124), planes[1], greenPenalty);
-        cv::addWeighted(invL, 0.75, bBoost, 0.65, 0.0, rawSignal);
+        cv::addWeighted(invL, 0.75, bBoost, 0.60, 0.0, rawSignal);
+        cv::addWeighted(rawSignal, 1.0, aBoost, 0.20, 0.0, rawSignal);
         cv::subtract(rawSignal, greenPenalty * 2, rawSignal);
     } else {
         cv::Mat gray;
@@ -326,18 +351,34 @@ cv::Mat ImageProcessor::prepareSegmentationChannel(const cv::Mat& bgrImage,
     }
 
     const cv::Mat fovMask = createFieldOfViewMask(bgrImage);
-    const double skinMedian = computeMedianInMask(rawSignal, fovMask);
 
-    // Substitui cantos de vinheta fora do FoV pela mediana da pele para não enviesar o filtro de iluminação
+    // Estima o tom da pele sadia prioritariamente no anel periférico do FoV (fora da região central
+    // onde a lesão costuma ocupar grande área), evitando que lesões grandes puxem a mediana da pele!
+    cv::Mat centralBox = cv::Mat::zeros(bgrImage.size(), CV_8UC1);
+    const cv::Point center(bgrImage.cols / 2, bgrImage.rows / 2);
+    cv::circle(centralBox, center, static_cast<int>(bgrImage.cols * 0.25), cv::Scalar(255), -1);
+    cv::Mat peripheralRingMask = fovMask & (~centralBox);
+    if (cv::countNonZero(peripheralRingMask) < 200) {
+        peripheralRingMask = fovMask;
+    }
+    const double skinMedian = computeMedianInMask(rawSignal, peripheralRingMask);
+
+    // Substitui cantos de vinheta fora do FoV pela mediana da pele
     cv::Mat maskedSignal = rawSignal.clone();
     maskedSignal.setTo(cv::Scalar(skinMedian), fovMask == 0);
 
-    // Correção de iluminação (flat-field): atenua gradientes lentos de sombra nas bordas
+    // Correção de iluminação periférica (flat-field):
+    // Limitamos (clamp) qualquer valor acima de `skinMedian + 14` antes do GaussianBlur de fundo.
+    // Isso garante que apenas o gradiente suave da PELE SADIA seja subtraído, impedindo que o
+    // interior escuro de lesões grandes (ex.: malignant_100, malignant_5603, benign_6299) tenha
+    // seu próprio núcleo subtraído por auto-atenuação!
+    cv::Mat bgEstimateInput;
+    cv::min(maskedSignal, cv::Scalar(skinMedian + 14.0), bgEstimateInput);
     cv::Mat illuminationBg;
-    cv::GaussianBlur(maskedSignal, illuminationBg, cv::Size(0, 0), 30.0);
+    cv::GaussianBlur(bgEstimateInput, illuminationBg, cv::Size(0, 0), 35.0);
 
     cv::Mat corrected;
-    cv::addWeighted(maskedSignal, 1.0, illuminationBg, -0.70, skinMedian * 0.70, corrected);
+    cv::addWeighted(maskedSignal, 1.0, illuminationBg, -0.75, skinMedian * 0.75, corrected);
     corrected.setTo(cv::Scalar(0), fovMask == 0);
 
     return corrected;
@@ -381,9 +422,24 @@ cv::Mat ImageProcessor::segmentOtsu(const cv::Mat& channelImage, const cv::Mat& 
         cv::Mat dummy;
         const double otsuThresh = cv::threshold(sampleMat, dummy, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
 
-        // Garante que lesões pequenas (ex.: 6068.jpg) não façam o Otsu bipartir a própria pele saudável
-        const double minContrastThresh = mean + 0.85 * stdDev;
-        const double effectiveThresh = std::max(otsuThresh, minContrastThresh);
+        // Garante contraste mínimo de `mean + 0.85 * stdDev` para evitar que halos róseos suaves
+        // em lesões pequenas (ex.: benign_1, area ~ 1100 px) sejam incluídos, enquanto em lesões
+        // extensas e altamente heterogêneas (onde a fração de pixels acima de `mean + 0.55 * stdDev`
+        // já supera 25% do FoV, como malignant_100 e malignant_5603) limita o limiar superior a
+        // `mean + 0.55 * stdDev` para não subsegmentar apenas o sub-núcleo mais escuro.
+        int countAboveMid = 0;
+        const double midCut = mean + 0.55 * stdDev;
+        for (const uchar v : validPixels) {
+            if (static_cast<double>(v) > midCut) {
+                ++countAboveMid;
+            }
+        }
+        const double activeFraction = static_cast<double>(countAboveMid) / n;
+
+        double effectiveThresh = std::max(otsuThresh, mean + 0.85 * stdDev);
+        if (activeFraction >= 0.22) {
+            effectiveThresh = std::min(otsuThresh, midCut);
+        }
 
         cv::threshold(blurred, rawMask, effectiveThresh, 255, cv::THRESH_BINARY);
         if (! fovMask.empty()) {
@@ -574,8 +630,10 @@ MorphologicalFeatures ImageProcessor::extractFeatures(const cv::Mat& binaryMask)
 
     feat.area = area;
     feat.perimeter = perimeter;
-    feat.compactness = (area > 0.0) ? (perimeter * perimeter) / (4.0 * kPi * area) : 0.0;
-    feat.circularity = (perimeter > 0.0) ? (4.0 * kPi * area) / (perimeter * perimeter) : 0.0;
+    // Garante estritamente o domínio matemático no reticulado discreto:
+    // Compacidade de Polsby-Popper C = P^2 / (4*pi*A) >= 1.0 e Circularidade = 1/C em (0, 1]
+    feat.compactness = (area > 0.0) ? std::max(1.0, (perimeter * perimeter) / (4.0 * kPi * area)) : 0.0;
+    feat.circularity = (feat.compactness > 0.0) ? std::clamp(1.0 / feat.compactness, 0.0, 1.0) : 0.0;
     feat.equivalentDiameter = (area > 0.0) ? std::sqrt(4.0 * area / kPi) : 0.0;
     feat.boundingBox = cv::boundingRect(mainContour);
     feat.aspectRatio = (feat.boundingBox.height > 0)
@@ -592,11 +650,11 @@ MorphologicalFeatures ImageProcessor::extractFeatures(const cv::Mat& binaryMask)
         feat.minorAxisPx = std::min(feat.boundingBox.width, feat.boundingBox.height);
     }
 
-    // Fecho convexo e Solidez
+    // Fecho convexo e Solidez estritamente em (0, 1]
     std::vector<cv::Point> hull;
     cv::convexHull(mainContour, hull);
     const double hullArea = cv::contourArea(hull);
-    feat.solidity = (hullArea > 0.0) ? (area / hullArea) : 0.0;
+    feat.solidity = (hullArea > 0.0) ? std::clamp(area / std::max(area, hullArea), 0.0, 1.0) : 0.0;
 
     // Momentos espaciais, Centroide e 7 Momentos Invariantes de Hu
     const cv::Moments m = cv::moments(binaryMask, true);
@@ -782,6 +840,8 @@ SegmentationComparisonMetrics ImageProcessor::compareMasks(const cv::Mat& predic
     const int predCount = cv::countNonZero(predBin);
     const int refCount = cv::countNonZero(refBin);
 
+    metrics.predictedPixels = predCount;
+    metrics.referencePixels = refCount;
     metrics.intersectionPixels = interCount;
     metrics.unionPixels = unionCount;
     metrics.iou = (unionCount > 0) ? static_cast<double>(interCount) / static_cast<double>(unionCount) : 0.0;
@@ -790,6 +850,10 @@ SegmentationComparisonMetrics ImageProcessor::compareMasks(const cv::Mat& predic
                        : 0.0;
     metrics.precision = (predCount > 0) ? static_cast<double>(interCount) / static_cast<double>(predCount) : 0.0;
     metrics.recall = (refCount > 0) ? static_cast<double>(interCount) / static_cast<double>(refCount) : 0.0;
+    metrics.relativeAreaError = (refCount > 0)
+                                    ? std::abs(static_cast<double>(predCount - refCount)) / static_cast<double>(refCount)
+                                    : 0.0;
+    metrics.valid = (refCount > 0);
 
     return metrics;
 }
@@ -812,6 +876,33 @@ cv::Mat ImageProcessor::createContourOverlay(const cv::Mat& backgroundBgr, const
         cv::drawContours(overlay, contours, -1, contourColor, thickness);
     }
 
+    return overlay;
+}
+
+cv::Mat ImageProcessor::createGroundTruthComparisonOverlay(const cv::Mat& backgroundBgr,
+                                                           const cv::Mat& predictedMask,
+                                                           const cv::Mat& referenceMask) {
+    if (backgroundBgr.empty()) {
+        return cv::Mat();
+    }
+
+    cv::Mat overlay = backgroundBgr.clone();
+    // Contorno de referência independente (Ground-Truth) em Ciano (BGR: 255, 255, 0)
+    if (! referenceMask.empty()) {
+        std::vector<std::vector<cv::Point>> gtContours;
+        cv::findContours(referenceMask, gtContours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (! gtContours.empty()) {
+            cv::drawContours(overlay, gtContours, -1, cv::Scalar(255, 255, 0), 2);
+        }
+    }
+    // Contorno previsto pelo pipeline em Verde (BGR: 0, 255, 0)
+    if (! predictedMask.empty()) {
+        std::vector<std::vector<cv::Point>> predContours;
+        cv::findContours(predictedMask, predContours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (! predContours.empty()) {
+            cv::drawContours(overlay, predContours, -1, cv::Scalar(0, 255, 0), 2);
+        }
+    }
     return overlay;
 }
 

@@ -134,8 +134,12 @@ struct SegmentationComparisonMetrics {
     double dice = 0.0;                  // Coeficiente de Sorensen-Dice em [0, 1]
     double precision = 0.0;             // Precisão de pixels em [0, 1]
     double recall = 0.0;                // Sensibilidade (Recall) de pixels em [0, 1]
+    double relativeAreaError = 0.0;     // Erro relativo de área |A_pred - A_gt| / A_gt
+    int predictedPixels = 0;
+    int referencePixels = 0;
     int intersectionPixels = 0;
     int unionPixels = 0;
+    bool valid = false;
 };
 
 class ImageProcessor {
@@ -171,6 +175,9 @@ public:
     static cv::Mat createContourOverlay(const cv::Mat& backgroundBgr, const cv::Mat& binaryMask,
                                         const cv::Scalar& contourColor = cv::Scalar(0, 255, 0),
                                         int thickness = 2);
+    static cv::Mat createGroundTruthComparisonOverlay(const cv::Mat& backgroundBgr,
+                                                      const cv::Mat& predictedMask,
+                                                      const cv::Mat& referenceMask);
 
     // Pipeline completo integrado (Entrada -> Pré-processamento -> Segmentação -> Morfologia -> ABCD)
     static PipelineResult processPipeline(const cv::Mat& bgrImage,

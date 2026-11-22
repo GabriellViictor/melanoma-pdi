@@ -206,7 +206,7 @@ O escopo do projeto foi delimitado de forma modular para permitir avanços progr
 * **Etapa M3 (Marco Final):** Implementação do extrator de características ABCD, geração dos vetores numéricos, treinamento do classificador em C++ (`cv::ml::SVM`) e apuração das métricas de desempenho (Sensibilidade, Especificidade e Acurácia).
 
 ## Código e resultados preliminares
-Na Etapa M1 foi estruturado o planejamento conceitual e a inspeção do dataset. Na **Etapa M2**, o pipeline de aquisição, remoção morfológica de pelos (*DullRazor* em dois estágios + Inpainting de Telea), supressão de vinhetamento, segmentação comparativa (Otsu no canal CIE $L^*a^*b^*$ vs. GrabCut) e extração completa dos descritores ABCD foi integralmente implementado em C++/OpenCV (`src/core/ImageProcessor.cpp`), com experimentos e resultados documentados em [`docs/relatorio_m2.md`](./relatorio_m2.md).
+Na Etapa M1 foi estruturado o planejamento conceitual e a inspeção do dataset. Na **Etapa M2** e na **Etapa M3 (Marco Final)**, o pipeline completo de aquisição, remoção morfológica de pelos (*DullRazor* em dois estágios + Inpainting de Telea), supressão de vinhetamento, segmentação comparativa (Otsu no canal CIE $L^*a^*b^*$ vs. GrabCut), extração auditada dos descritores ABCD, avaliação contra máscaras de referência independentes (`docs/ground_truth/`) e reconhecimento experimental de padrões (`LesionClassifier` — caráter estritamente não clínico) foi integralmente implementado e validado em C++/OpenCV, com resultados finais documentados em [`docs/relatorio_m3.md`](./relatorio_m3.md).
 
 
 ## Referências

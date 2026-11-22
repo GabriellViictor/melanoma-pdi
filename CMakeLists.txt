@@ -31,6 +31,7 @@ message(STATUS "OpenCV config: ${OpenCV_DIR}")
 add_library(melanoma_core STATIC
     src/io/DatasetManager.cpp
     src/core/ImageProcessor.cpp
+    src/core/LesionClassifier.cpp
 )
 
 target_include_directories(melanoma_core PUBLIC
