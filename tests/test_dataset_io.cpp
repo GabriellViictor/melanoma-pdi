@@ -214,14 +214,59 @@ bool runPipelineAlgorithmTest() {
     }
 
     melanoma::core::LesionClassifier clf;
-    if (! clf.trainSvm(mockTrain)) {
+    if (! clf.trainSvm(mockTrain, mockTrain)) {
         std::cerr << "[FAIL] Falha ao treinar classificador SVM nas amostras sinteticas.\n";
         return false;
     }
     const auto evalSvm = clf.evaluateSvm(mockTrain);
-    if (evalSvm.accuracy < 0.85) {
-        std::cerr << "[FAIL] Acuracia do classificador SVM sintetico abaixo do esperado: "
-                  << evalSvm.accuracy << "\n";
+    const auto evalMinDist = clf.evaluateMinDist(mockTrain);
+    if (evalSvm.accuracy < 0.85 || evalMinDist.accuracy < 0.85) {
+        std::cerr << "[FAIL] Acuracia dos classificadores sinteticos abaixo do esperado: SVM="
+                  << evalSvm.accuracy << ", MinDist=" << evalMinDist.accuracy << "\n";
+        return false;
+    }
+
+    // Valida persistencia do modelo treinado (saveModel -> loadModel -> predicao cega identica)
+    const std::filesystem::path tmpModel = std::filesystem::temp_directory_path() / "melanoma_test_model.yml";
+    if (! clf.saveModel(tmpModel)) {
+        std::cerr << "[FAIL] Falha ao salvar modelo treinado em disco.\n";
+        return false;
+    }
+    melanoma::core::LesionClassifier reloadedClf;
+    if (! reloadedClf.loadModel(tmpModel)) {
+        std::cerr << "[FAIL] Falha ao recarregar modelo salvo do disco.\n";
+        return false;
+    }
+    const auto evalReloaded = reloadedClf.evaluateSvm(mockTrain);
+    std::error_code rmEc;
+    std::filesystem::remove(tmpModel, rmEc);
+    std::filesystem::remove(tmpModel.parent_path() / "melanoma_test_model_svm.yml", rmEc);
+    if (std::abs(evalReloaded.accuracy - evalSvm.accuracy) > 1e-6) {
+        std::cerr << "[FAIL] Modelo recarregado divergiu do modelo original.\n";
+        return false;
+    }
+
+    // Valida isolamento de inferencia estritamente cega (BlindFeatureSample nao contem rotulo nem ID)
+    std::vector<melanoma::core::BlindFeatureSample> blindBatch;
+    std::vector<melanoma::io::LesionClass> separateTruth;
+    for (const auto& s : mockTrain) {
+        blindBatch.push_back({s.morph, s.color});
+        separateTruth.push_back(s.groundTruthLabel);
+    }
+    const auto blindPreds = clf.predictSvmBatchBlind(blindBatch);
+    const auto blindEval = melanoma::core::LesionClassifier::computeMetricsFromPredictions(blindPreds, separateTruth);
+    if (blindEval.accuracy < 0.85) {
+        std::cerr << "[FAIL] Inferencia estritamente cega divergiu da avaliacao padrao.\n";
+        return false;
+    }
+
+    // Valida hash FNV-1a de imagem (deteccao de imagens duplicadas entre train/ e test/)
+    const auto hashA = melanoma::core::LesionClassifier::computeImageHash(testImg);
+    cv::Mat modifiedImg = testImg.clone();
+    modifiedImg.at<cv::Vec3b>(10, 10) = cv::Vec3b(0, 0, 0);
+    const auto hashB = melanoma::core::LesionClassifier::computeImageHash(modifiedImg);
+    if (hashA == 0 || hashA == hashB) {
+        std::cerr << "[FAIL] Hash FNV-1a falhou ao diferenciar matrizes de pixels distintas.\n";
         return false;
     }
 

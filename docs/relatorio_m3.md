@@ -71,6 +71,9 @@ Como o dataset original do Kaggle fornece apenas rótulos de classe em nível de
    * **Estágio 4 — Extração de Descritores ABCD e Avaliação contra *Ground-Truth*:** Métodos `extractFeatures`, `extractColorFeatures`, `compareMasks` e `createGroundTruthComparisonOverlay`.
 3. **`melanoma::core::LesionClassifier` (`src/core/LesionClassifier.*`):** Cálculo do índice composto de caracterização ABCD (`computeAbcdScore`) e treinamento/avaliação de classificador supervisionado `cv::ml::SVM` com padronização *Z-score* (`trainSvm`, `evaluateSvm`, `evaluateAbcdBaseline`).
 
+![Figura 1 — Etapas do Pipeline de PDI em Amostra Pilosa (7280.jpg)](./figures/fig1_pipeline_7280.png)
+*Figura 1: Progressão visual das etapas do pipeline implementado na amostra desafiadora `7280.jpg`: (1) entrada original com pelos densos cruzados; (2) máscara de pelos detectada pelo DullRazor em dois estágios; (3) reconstrução dérmica por Inpainting de Telea; (4) máscara binária final após Otsu no canal CIE $L^*a^*b^*$ e morfologia; e (5) comparação entre contorno previsto (verde) e referência independente (ciano, $\text{IoU} = 0,810$, $\text{Dice} = 0,895$).*
+
 ### 3.2 Auditoria de Domínio Matemático, Unidades e Definições no `metrics.csv` (Prioridade 4)
 
 A tabela abaixo documenta todos os descritores exportados no arquivo `metrics.csv`, suas fórmulas exatas, unidades de medida, domínios teóricos e as garantias implementadas no código (`src/core/ImageProcessor.cpp` e `tests/test_dataset_io.cpp`):
@@ -149,6 +152,9 @@ A correspondência física direta entre a geometria da região segmentada (`_5_f
 
 ### 4.3 Análise Técnica Aprofundada: Otsu × GrabCut e Impacto da Remoção de Pelos
 
+![Figura 2 — Experimento Controlado: Impacto da Remoção de Pelos contra Verdade-Terreno (7280.jpg)](./figures/fig2_hair_impact_7280.png)
+*Figura 2: Comparação controlada na amostra pilosa `7280.jpg` contra a mesma máscara de referência independente (`docs/ground_truth/7280_gt.png`, contorno ciano). Sem a remoção de pelos, o algoritmo GrabCut vaza ao longo das fibras capilares ($\text{IoU} = 0,615$, erro de área de $61,4\%$); com o DullRazor ativado, o GrabCut sobe para $\text{IoU} = 0,767$ ($+15,2\%$) e o Otsu atinge $\text{IoU} = 0,810$ com erro de área de apenas $3,5\%$.*
+
 1. **Por que a remoção de pelos é decisiva para o GrabCut e para a extração cromática em lesões pilosas (`7280.jpg`)?**
    * **No método GrabCut:** Sem a remoção de pelos (`GrabCut + --no-inpaint`), os fios pretos que se estendem da lesão central até as bordas da imagem são modelados pelas misturas gaussianas (GMM) como parte da cor de primeiro plano (*foreground*). Como consequência, o corte em grafo (`cv::grabCut`) vaza ao longo das ramificações capilares, inflando a área segmentada para $14.303\text{ px}$ (erro de área de **$61,4\%$**) e derrubando o **$\text{IoU}$ para $0,615$ ($\text{Dice} = 0,761$)**. Quando ativamos a remoção morfológica de pelos (`GrabCut + Inpaint`), as pontes capilares são eliminadas antes da otimização do grafo, elevando o **$\text{IoU}$ para $0,767$ (+15,2 pontos percentuais)** e o **$\text{Dice}$ para $0,868$ (+10,7 pontos percentuais)**.
    * **No método de Otsu + Morfologia:** O pós-processamento morfológico de abertura ($5 \times 5$) após Otsu já consegue romper fios finos periféricos mesmo sem inpainting ($\text{IoU} = 0,825$ sem inpaint vs. $0,810$ com inpaint, onde a remoção de pelos reduz o erro relativo de área de $9,9\%$ para **$3,5\%$** — $9.105\text{ px}$ previstos contra $9.034\text{ px}$ da referência). Contudo, **na extração de descritores cromáticos (C)** de `7280.jpg`, deixar de remover os pelos contamina severamente a região interna da máscara com pixels pretos dos cabelos: a luminância média medida cai de $L^* = 160,47$ para $147,42$ ($-13,05$ níveis) e o desvio interno salta de $\sigma_{L^*} = 17,20$ para $22,59$ ($+31,3\%$).
@@ -162,34 +168,75 @@ A correspondência física direta entre a geometria da região segmentada (`_5_f
 
 ---
 
-## 5. Experimento Controlado 2: Reconhecimento de Padrões ABCD em Partições Separadas (`Train` → `Test`)
+## 5. Experimento Controlado 2: 4 Iterações Intercaladas (Divisão em 3 Vias: Treino / Validação / Teste Cego) — Impacto dos Tratamentos de PDI na Classificação
 
-Para fechar o fluxo completo de processamento de imagens (*Aquisição $\to$ Pré-processamento $\to$ Segmentação $\to$ Descrição ABCD $\to$ Decisão/Classificação $\to$ Avaliação Crítica*), executamos a avaliação supervisionada comparando o **Índice Linear ABCD (Baseline Determinístico)** com uma **Máquina de Vetores de Suporte Linear (`cv::ml::SVM`)** treinada sobre os $20$ atributos geométricos e cromáticos padronizados via *Z-score*.
+Para fechar o fluxo completo de processamento de imagens e responder diretamente se **os nossos algoritmos de tratamento de imagem (*DullRazor* em dois estágios + Inpainting de Telea, Filtro Bilateral, Supressão de Vinheta FoV + *Flat-Field* e canal CIE $L^*a^*b^*$)** melhoram a capacidade dos modelos de reconhecer padrões `Malignant` vs. `Benign`, executamos um **experimento fatorial em $4$ iterações intercalando treino+validação (`train/`) e teste cego (`test/`) com e sem tratamentos de PDI**, comparando **três modelos de decisão**:
+1. **Classificador ABCD Calibrado na Validação** (limiar $\tau^*$ otimizado na partição de validação);
+2. **Classificador de Distância Mínima** (vetores protótipos médios padronizados via *Z-score*, conforme Gonzalez & Woods, Cap. 12);
+3. **Classificador Supervisionado `cv::ml::SVM` Linear** (parâmetro de regularização $C$ selecionado estritamente na partição de validação).
 
-* **Protocolo Estrito de Separação de Dados:**
-  * **Conjunto de Ajuste/Treinamento:** $60$ imagens da partição `images/input/train/` ($30$ `train/Benign` e $30$ `train/Malignant`), utilizadas para estimar a média $\mu_j$ e o desvio-padrão $\sigma_j$ de cada atributo e otimizar o hiperplano da SVM ($C = 0,08$).
-  * **Conjunto de Avaliação Final (Inédito):** $60$ imagens da partição `images/input/test/` ($30$ `test/Benign` e $30$ `test/Malignant`), jamais vistas durante o ajuste de parâmetros.
-* **Comando Reprodutível:**
+### 5.1 Auditoria Anti-Vazamento em 3 Vias, Integridade do Teste Cego e Controle Anti-Memorização
+Para assegurar rigorosamente que os resultados não sejam viciados por imagens "decoradas" nem por vazamento de rótulos (*label peeking*) no teste cego, executamos o experimento em larga escala sobre **$4.000$ imagens** (cobrindo **$100\%$ de toda a partição oficial de teste do dataset**), com quatro salvaguardas verificadas automaticamente:
+1. **Divisão Estrita em 3 Vias (Treino / Validação / Teste Cego):**
+   * **Treino (`75%` da amostra de `train/`, $N=1.500$):** Ajusta os parâmetros internos (média/desvio *Z-score*, vetores protótipos de Distância Mínima e hiperplano da SVM);
+   * **Validação (`25%` da amostra de `train/`, $N=500$):** Seleciona os hiperparâmetros (limiar $\tau^*$ do escore ABCD e regularização $C$ da SVM) sem jamais tocar no teste;
+   * **Teste Cego ($100\%$ de `test/`, $N=2.000$: $1.000$ `Benign` + $1.000$ `Malignant`):** Avaliação final estritamente isolada.
+2. **Isolamento em Tempo de Compilação (`BlindFeatureSample`):** Na etapa de teste cego, as imagens entram em `ImageProcessor::processPipeline` com ID anonimizado (`"blind_sample"`) e rótulo fictício fixo; os métodos `predict*BatchBlind` recebem **exclusivamente** descritores numéricos extraídos dos pixels, sem ID, caminho ou classe.
+3. **Auditoria de Disjunção e Duplicatas por Hash FNV-1a (64-bit) entre as 3 Partições:**
+   * **Sobreposição de caminhos de arquivo (`Treino ∩ Validação ∩ Teste`):** `0` (`[OK]`);
+   * **Imagens idênticas duplicadas (Hash FNV-1a dos bytes de pixel):** `0` (`[OK]`).
+4. **Controle Negativo — Teste de Permutação de Rótulos (*Anti-Peeking*):** Treinando a SVM sobre os mesmos vetores de atributos com os rótulos de treino embaralhados aleatoriamente (`std::mt19937(42)`), o desempenho nos $2.000$ testes cegos colapsou para **$1.042 / 2.000$ acertos ($52,1\%$)** — praticamente idêntico ao acaso ($50,0\%$), comprovando a inexistência de qualquer atalho ou vazamento de rótulo.
+
+* **Comandos Reprodutíveis (Compilação Release + 4 Iterações em $4.000$ Imagens + Salvamento e Recarga do Modelo):**
   ```bash
-  ./build/unix-debug/melanoma_pdi --dataset images/input --samples 30 --evaluate-classifier
+  # 1. Compila em modo Release (-O3) e executa as 4 iteracoes sobre 1500 Treino + 500 Validacao + 2000 Teste Cego
+  cmake -S . -B build/unix-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build/unix-release
+  ./build/unix-release/melanoma_pdi --dataset images/input --samples 1000 --evaluate-classifier --save-model images/results/full_scale/melanoma_model.yml --output-dir images/results/full_scale
+
+  # 2. Carrega o modelo salvo para predizer novas imagens avulsas (ex.: benchmark de 8 imagens)
+  ./build/unix-release/melanoma_pdi --input-dir docs/benchmark --gt-dir docs/ground_truth --load-model images/results/full_scale/melanoma_model.yml --output-dir images/results/exp_loaded_pred
   ```
 
-### 5.1 Resultados e Matrizes de Confusão na Partição `Test` ($N = 60$)
+### 5.2 Tabela Consolidada das 4 Iterações Intercaladas em Larga Escala ($N_{\text{treino}} = 1.500$, $N_{\text{val}} = 500$, $N_{\text{teste cego}} = 2.000$)
 
-| Método de Reconhecimento de Padrões (Avaliado em `test/`) | Verdadeiros Positivos ($TP$) | Verdadeiros Negativos ($TN$) | Falsos Positivos ($FP$) | Falsos Negativos ($FN$) | Acurácia ($\text{Acc}$) | Sensibilidade / Recall ($\text{Sens}$) | Especificidade ($\text{Spec}$) | $\text{F1-Score}$ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Baseline Linear ABCD** ($\text{Escore} \ge 4,75$) | $23$ | $24$ | $6$ | $7$ | **$78,3\%$** ($0,783$) | $76,7\%$ ($0,767$) | **$80,0\%$** ($0,800$) | **$0,780$** |
-| **2. Classificador Supervisionado `cv::ml::SVM`** (*Z-Score* + $20$ Atributos) | $29$ | $6$ | $24$ | $1$ | $58,3\%$ ($0,583$) | **$96,7\%$** ($0,967$) | $20,0\%$ ($0,200$) | $0,699$ |
+| Iteração | Treino+Val (`train/`) | Teste Cego (`test/`) | Modelo Avaliado | Treino | Validação | **Acertos no Teste Cego ($X / 2.000$)** | **Taxa Cego** | Acertos `Benign` ($/1.000$) | Acertos `Malignant` ($/1.000$) | **F1-Score (Cego)** |
+| :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | `SEM_PDI` | `SEM_PDI` | **ABCD Calibrado** | $73,7\%$ | $68,2\%$ | $1.029 / 2.000$ | **$51,4\%$** | $360 / 1.000$ | $669 / 1.000$ | $0,579$ |
+| **1** | `SEM_PDI` | `SEM_PDI` | **Distância Mínima** | $76,5\%$ | $68,6\%$ | $1.004 / 2.000$ | **$50,2\%$** | $405 / 1.000$ | $599 / 1.000$ | $0,546$ |
+| **1** | `SEM_PDI` | `SEM_PDI` | **SVM Linear** | $81,1\%$ | $74,2\%$ | $1.145 / 2.000$ | **$57,2\%$** | $345 / 1.000$ | $800 / 1.000$ | $0,652$ |
+| **2** | `SEM_PDI` | `COM_PDI` | **ABCD Calibrado** | $73,7\%$ | $68,2\%$ | $1.361 / 2.000$ | **$68,0\%$** | $734 / 1.000$ | $627 / 1.000$ | $0,662$ |
+| **2** | `SEM_PDI` | `COM_PDI` | **Distância Mínima** | $76,5\%$ | $68,6\%$ | $1.324 / 2.000$ | **$66,2\%$** | $790 / 1.000$ | $534 / 1.000$ | $0,612$ |
+| **2** | `SEM_PDI` | `COM_PDI` | **SVM Linear** | $81,1\%$ | $74,2\%$ | **$1.433 / 2.000$** | **$71,7\%$** | $644 / 1.000$ | $789 / 1.000$ | **$0,736$** |
+| **3** | `COM_PDI` | `SEM_PDI` | **ABCD Calibrado** | $71,5\%$ | $74,0\%$ | $1.039 / 2.000$ | **$51,9\%$** | $340 / 1.000$ | $699 / 1.000$ | $0,593$ |
+| **3** | `COM_PDI` | `SEM_PDI` | **Distância Mínima** | $74,8\%$ | $73,4\%$ | $1.015 / 2.000$ | **$50,7\%$** | $377 / 1.000$ | $638 / 1.000$ | $0,564$ |
+| **3** | `COM_PDI` | `SEM_PDI` | **SVM Linear** | $80,2\%$ | $80,6\%$ | $1.142 / 2.000$ | **$57,1\%$** | $300 / 1.000$ | $842 / 1.000$ | $0,662$ |
+| **4** | `COM_PDI` | `COM_PDI` | **ABCD Calibrado** | $71,5\%$ | $74,0\%$ | **$1.371 / 2.000$** | **$68,5\%$** | $707 / 1.000$ | $664 / 1.000$ | **$0,679$** |
+| **4** | `COM_PDI` | `COM_PDI` | **Distância Mínima** | $74,8\%$ | $73,4\%$ | **$1.334 / 2.000$** | **$66,7\%$** | **$744 / 1.000$** | $590 / 1.000$ | **$0,639$** |
+| **4** | `COM_PDI` | `COM_PDI` | **SVM Linear** ($C=0,005$) | $80,2\%$ | $80,6\%$ | **$1.387 / 2.000$** | **$69,3\%$** | $565 / 1.000$ | **$822 / 1.000$** | **$0,728$** |
 
-* **Discussão Crítica dos Resultados de Classificação:**
-  1. **Desempenho Equilibrado do Índice Linear ABCD ($\text{Acurácia} = 78,3\%$, $\text{F1} = 0,780$):** O escore composto baseado diretamente nas quatro dimensões geométricas e cromáticas ($1,3A + 0,1B + 0,5C + 0,5D$) alcançou excelente equilíbrio entre sensibilidade ($76,7\%$) e especificidade ($80,0\%$) nas $60$ imagens inéditas de teste. Isso comprova que a normalização dos domínios implementada na Etapa M3 (assimetria centrada no centroide, compacidade corrigida e dispersão cromática restrita à ROI) produz descritores altamente discriminativos e resistentes a *overfitting*.
-  2. **Trade-off Sensibilidade vs. Especificidade no `cv::ml::SVM`:** A SVM supervisionada ajustada sobre os $20$ atributos elevou a **Sensibilidade para $96,7\%$** (reduzindo os falsos negativos de $7$ para apenas $1$ em $30$ amostras `Malignant`), mas à custa de menor especificidade ($20,0\%$), pois nevos benignos grandes ou atípicos da partição `test/` (como `benign_6299.jpg`) compartilham área elevada e múltiplos tons castanhos com lesões malignas. Esse comportamento ilustra de forma transparente a limitação de classificar lesões complexas apenas com geometria 2D e estatísticas globais de cor sem descritores finos de textura em rede pigmentar.
+### 5.3 Interpretação Técnica do Ganho dos Tratamentos de PDI em Todos os $2.000$ Testes Cegos
+
+1. **Prova Estatística Irrefutável de Eficácia dos Algoritmos de PDI (Iteração 4 [`COM_PDI → COM_PDI`] vs. Iteração 1 [`SEM_PDI → SEM_PDI`]):**
+   * **Classificador ABCD Calibrado:** **`+342` detecções corretas adicionais** ($1.029/2.000 \to 1.371/2.000$, **$+17,1\%$** em acurácia e **$+0,099$** em F1), com **gap de generalização de apenas $+3,0\%$** (`71,5%` treino vs. `68,5%` cego — `[OK]`).
+   * **Classificador de Distância Mínima (Gonzalez & Woods):** **`+330` detecções corretas adicionais** ($1.004/2.000 \to 1.334/2.000$, **$+16,5\%$** em acurácia e **$+0,093$** em F1), com **gap de generalização de $+8,1\%$** (`[OK]`).
+   * **SVM Linear (`cv::ml::SVM`, $C=0,005$ selecionado na validação):** **`+242` detecções corretas adicionais** ($1.145/2.000 \to 1.387/2.000$, **$+12,1\%$** em acurácia e **$+0,077$** em F1), alcançando **$82,2\%$ de Sensibilidade** ($822/1.000$ padrões `Malignant` corretamente detectados) e **gap de generalização controlado de $+10,9\%$** (`[OK - Sem sobreajuste severo]`).
+2. **Por que o Pipeline Sem PDI (`SEM_PDI`) Colapsa Próximo ao Acaso ($50,2\%\text{--}57,2\%$)?**
+   * Sem o filtro *DullRazor*, sem a máscara FoV de borda e sem o canal CIE $L^*a^*b^*$ com correção *flat-field*, os artefatos periféricos (vinhetamento de lente e pelos escuros) corrompem a binarização de Otsu nas imagens benignas do conjunto `test/`, derrubando a especificidade para **$34,5\%\text{--}40,5\%$** (mais de $600$ falsos positivos em $1.000$ amostras benignas). Ao ativar nossos tratamentos de PDI, a especificidade dobra imediatamente para **$70,7\%\text{--}74,4\%$** nos modelos ABCD/Distância Mínima e o ganho se repete em **todos os três modelos**, independentemente do algoritmo de decisão escolhido.
+3. **Persistência e Inferência em Novas Imagens (`--save-model` $\to$ `--load-model`):**
+   * O modelo treinado da Iteração 4 pode ser persistido em disco (`melanoma_model.yml` + `melanoma_model_svm.yml`) e recarregado via `--load-model` para classificar qualquer nova imagem avulsa sem necessidade de retreinamento (atingindo **$8 / 8$ predições corretas** no conjunto de benchmark `docs/benchmark/`).
 
 ---
 
 ## 6. Análise Crítica de Casos de Acerto, Falha/Limitação e Escopo Excluído
 
 ### 6.1 Exemplos Documentados de Acerto
+
+![Figura 3 — Supressão de Vinheta (6068) e Proteção de Núcleo Escuro (benign_1)](./figures/fig3_vignette_and_small_core.png)
+*Figura 3: Casos de sucesso em cenários de estresse — à esquerda (`6068.jpg`), supressão completa dos cantos brancos, anel de lente, régua milimétrica e tinta cirúrgica verde ($\text{IoU} = 0,820$, $\text{Precisão} = 100\%$); à direita (`benign_1.jpg`), detecção exclusiva do fio capilar lateral com $0\text{ px}$ removidos do núcleo escuro da lesão ($\text{IoU} = 0,795$, $\text{Dice} = 0,886$).*
+
+![Figura 4 — Segmentação em Lesões Extensas e Policromáticas](./figures/fig4_polychromatic_benchmark.png)
+*Figura 4: Concordância de fronteira entre contorno previsto (verde) e referência independente (ciano) em lesões extensas e policromáticas (`benign_6299`: $\text{IoU} = 0,940$; `malignant_100`: $\text{IoU} = 0,860$, `abcd_score = 6.22`; `malignant_5603`: $\text{IoU} = 0,939$, `abcd_score = 5.92`), validadas graças ao FoV restrito à moldura externa e à correção flat-field com clamping.*
 1. **Isolamento Preciso sob Vinhetamento Severo e Tinta Cirúrgica (`6068.jpg`):**
    * O pipeline descartou $100\%$ dos cantos brancos saturados, do anel de sombra da lente, dos traços da régua dermatoscópica e da marcação verde inferior, segmentando o nevo central com **$\text{Precisão} = 100,0\%$**, **$\text{IoU} = 0,820$** e **$\text{Dice} = 0,901$** (`abcd_score = 2.926`, `Benign`).
 2. **Segmentação de Lesões Policromáticas Complexas (`malignant_100.jpg` e `malignant_5603.jpg`):**

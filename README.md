@@ -138,7 +138,9 @@ Opcoes disponiveis:
   --no-inpaint               Desativa a remocao de pelos (util para experimentos comparativos)
   --no-bilateral             Desativa o filtro bilateral pos-inpainting
   --no-vignette-filter       Desativa a supressao de vinhetamento e correcao de iluminacao
-  --evaluate-classifier      Treina classificador de padroes ABCD (SVM vs Baseline) em train/ e avalia em test/
+  --evaluate-classifier      Executa 4 iteracoes (Treino / Validacao / Teste Cego) COM vs SEM PDI
+  --save-model <path.yml>    Salva o modelo treinado da Iteracao 4 (COM PDI) para uso em novas imagens
+  --load-model <path.yml>    Carrega modelo salvo (.yml) para predizer novas imagens via --image/--input-dir
   --csv <path>               Caminho do arquivo CSV de metricas (padrao: <output-dir>/metrics.csv)
   -h, --help                 Exibe a mensagem de ajuda
 ~~~
@@ -158,10 +160,15 @@ Opcoes disponiveis:
   ./build/unix-debug/melanoma_pdi --input-dir docs/benchmark --gt-dir docs/ground_truth --seg-method grabcut --no-inpaint --output-dir images/results/exp_grabcut_no_inpaint
   ~~~
 
-* **3. Avaliação do Classificador de Padrões ABCD em Partições Separadas (`train/` $\to$ `test/`):**
-  *(Requer dataset baixado via `./scripts/download_dataset.sh`)*
+* **3. Experimento em 4 Iterações Intercaladas (Divisão em 3 Vias: Treino / Validação / Teste Cego + Salvamento do Modelo):**
+  *(Requer dataset baixado via `./scripts/download_dataset.sh`; exibe o resumo `X / Y` detecções corretas e matriz de confusão ao final de cada iteração, executa auditoria anti-vazamento e salva `classification_iterations.csv` e o modelo `.yml`)*
   ~~~bash
-  ./build/unix-debug/melanoma_pdi --dataset images/input --samples 30 --evaluate-classifier
+  ./build/unix-debug/melanoma_pdi --dataset images/input --samples 60 --evaluate-classifier --save-model images/results/melanoma_model.yml --output-dir images/results/exp_4iter
+  ~~~
+
+* **4. Inferência em Novas Imagens Carregando o Modelo Treinado (`--load-model`):**
+  ~~~bash
+  ./build/unix-debug/melanoma_pdi --input-dir docs/benchmark --gt-dir docs/ground_truth --load-model images/results/melanoma_model.yml --output-dir images/results/pred_benchmark
   ~~~
 
 ---
