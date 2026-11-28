@@ -283,6 +283,75 @@ bool runPipelineAlgorithmTest() {
     return true;
 }
 
+bool runFailureModesTest() {
+    std::cout << "[TEST] Verificando tratamento de situacoes de falha e entradas invalidas...\n";
+
+    // 1. Imagem vazia
+    const auto emptyRes = melanoma::core::ImageProcessor::processPipeline(cv::Mat(), "empty_img");
+    if (emptyRes.success || emptyRes.features.valid || emptyRes.errorMessage.empty()) {
+        std::cerr << "[FAIL] processPipeline deveria falhar com mensagem de erro em imagem vazia.\n";
+        return false;
+    }
+
+    // 2. Imagem uniforme sem lesao
+    cv::Mat uniformImg(224, 224, CV_8UC3, cv::Scalar(180, 180, 180));
+    const auto uniformRes = melanoma::core::ImageProcessor::processPipeline(uniformImg, "uniform_img");
+    if (uniformRes.success || uniformRes.features.valid) {
+        std::cerr << "[FAIL] processPipeline deveria retornar success=false em imagem uniforme sem lesao.\n";
+        return false;
+    }
+
+    // 3. compareMasks com entradas invalidas (vazias, dimensoes incompativeis e GT zerado)
+    const auto emptyCmp = melanoma::core::ImageProcessor::compareMasks(cv::Mat(), cv::Mat());
+    if (emptyCmp.valid || emptyCmp.iou != 0.0 || emptyCmp.dice != 0.0) {
+        std::cerr << "[FAIL] compareMasks deveria retornar valid=false e metricas zeradas para mascaras vazias.\n";
+        return false;
+    }
+
+    cv::Mat mask100 = cv::Mat::ones(100, 100, CV_8UC1) * 255;
+    cv::Mat mask224 = cv::Mat::ones(224, 224, CV_8UC1) * 255;
+    const auto mismatchCmp = melanoma::core::ImageProcessor::compareMasks(mask100, mask224);
+    if (mismatchCmp.valid) {
+        std::cerr << "[FAIL] compareMasks deveria retornar valid=false para dimensoes incompativeis.\n";
+        return false;
+    }
+
+    cv::Mat zeroGt = cv::Mat::zeros(224, 224, CV_8UC1);
+    const auto zeroGtCmp = melanoma::core::ImageProcessor::compareMasks(mask224, zeroGt);
+    if (zeroGtCmp.valid) {
+        std::cerr << "[FAIL] compareMasks deveria retornar valid=false quando a mascara de referencia e vazia.\n";
+        return false;
+    }
+
+    // 4. loadModel com arquivo inexistente
+    melanoma::core::LesionClassifier clf;
+    if (clf.loadModel("caminho_inexistente_melanoma_999.yml") || clf.isTrained()) {
+        std::cerr << "[FAIL] loadModel deveria retornar false e manter isTrained() == false para arquivo inexistente.\n";
+        return false;
+    }
+
+    // 5. trainSvm com amostras insuficientes (< 4 amostras validas)
+    if (clf.trainSvm({}) || clf.isTrained()) {
+        std::cerr << "[FAIL] trainSvm deveria retornar false para vetor de treino vazio.\n";
+        return false;
+    }
+    std::vector<melanoma::core::ClassifierSample> tinyTrain(2);
+    if (clf.trainSvm(tinyTrain) || clf.isTrained()) {
+        std::cerr << "[FAIL] trainSvm deveria retornar false para menos de 4 amostras validas.\n";
+        return false;
+    }
+
+    // 6. DatasetManager::inspectDataset em diretorio inexistente
+    const auto missingReport = melanoma::io::DatasetManager::inspectDataset("diretorio_inexistente_melanoma_999");
+    if (missingReport.rootExists || missingReport.isValid()) {
+        std::cerr << "[FAIL] inspectDataset deveria reportar rootExists=false e isValid=false para caminho inexistente.\n";
+        return false;
+    }
+
+    std::cout << "[PASS] Todos os modos de falha e entradas invalidas foram tratados com seguranca!\n\n";
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -299,6 +368,8 @@ int main(int argc, char** argv) {
             mode = "processing";
         } else if (arg == "--test-pipeline") {
             mode = "pipeline";
+        } else if (arg == "--test-failures") {
+            mode = "failures";
         }
     }
 
@@ -310,6 +381,9 @@ int main(int argc, char** argv) {
     bool ok = true;
     if (mode == "all" || mode == "pipeline") {
         ok = runPipelineAlgorithmTest() && ok;
+    }
+    if (mode == "all" || mode == "failures") {
+        ok = runFailureModesTest() && ok;
     }
     if (mode == "all" || mode == "dataset") {
         ok = runDatasetIntegrityTest(datasetRoot) && ok;

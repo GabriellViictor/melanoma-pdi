@@ -58,6 +58,7 @@ add_executable(melanoma_tests
 target_link_libraries(melanoma_tests PRIVATE melanoma_core)
 
 add_test(NAME core_pipeline_test COMMAND melanoma_tests --test-pipeline)
+add_test(NAME failure_modes_test COMMAND melanoma_tests --test-failures)
 add_test(NAME dataset_integrity COMMAND melanoma_tests --test-dataset)
 add_test(NAME pipeline_smoke_test COMMAND melanoma_tests --test-processing)
 
